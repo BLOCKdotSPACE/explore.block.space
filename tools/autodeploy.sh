@@ -11,7 +11,11 @@
 #              (34 s, ~4 GB, on the E-cores), themes and resources copied the
 #              way `npm run sync-assets` does minus its network downloads,
 #              swap into place, restart mempool-web, smoke-check.
-#   frontend/serve-native.js alone  → just restart mempool-web.
+#   frontend/serve-native.js, frontend/previews/  → just restart mempool-web
+#              (after `npm ci` in frontend/previews when its lockfile changed
+#              or it was never installed: one package, resvg, for the
+#              link-preview images. A failed install is logged, not fatal:
+#              serve-native then serves every page with the default card).
 #
 # A failed build leaves the live dist untouched. A failed smoke check swaps the
 # previous dist back, restarts, stashes any local edits and resets the checkout
@@ -55,7 +59,8 @@ PY
   }
   web_ok() {
     [ "$(http http://127.0.0.1:$web_port/)" = 200 ] && [ "$(http http://127.0.0.1:$web_port/en-US/index.html)" = 200 ] \
-      && [ "$(http http://127.0.0.1:$web_port/api/v1/blocks/tip/height)" = 200 ]
+      && [ "$(http http://127.0.0.1:$web_port/api/v1/blocks/tip/height)" = 200 ] \
+      && [ "$(http http://127.0.0.1:$web_port/mempool-block/0)" = 200 ]   # a page whose head is rewritten (link previews)
   }
   settle() {   # $1 = check function, $2 = seconds of wall clock to allow
     local deadline=$(( $(date +%s) + $2 ))
@@ -96,8 +101,8 @@ PY
 
   local do_be=0 do_fe=0 do_web=0
   echo "$changed" | grep -E '^backend/'  | grep -qvE '\.md$'                        && do_be=1
-  echo "$changed" | grep -E '^frontend/' | grep -qvE '(\.md$|^frontend/serve-native\.js$)' && do_fe=1
-  echo "$changed" | grep -qE '^frontend/serve-native\.js$'                            && do_web=1
+  echo "$changed" | grep -E '^frontend/' | grep -qvE '(\.md$|^frontend/serve-native\.js$|^frontend/previews/)' && do_fe=1
+  echo "$changed" | grep -qE '^frontend/(serve-native\.js$|previews/)'                && do_web=1
   [ "$force" = --force-backend ]  && do_be=1
   [ "$force" = --force-frontend ] && do_fe=1
   if [ $do_be = 0 ] && [ $do_fe = 0 ] && [ $do_web = 0 ]; then log "nothing served changed; no rebuild"; echo "$new" > "$marker"; return 0; fi
@@ -129,6 +134,14 @@ PY
     swap_in backend && systemctl --user restart "$api_unit"
     if settle api_ok 180; then log "backend restarted at ${new:0:7}; tip following the node"
     else log "backend at ${new:0:7} failed its check"; rollback backend; return 1; fi
+  fi
+
+  if [ $do_fe = 1 ] || [ $do_web = 1 ]; then
+    if [ -f frontend/previews/package-lock.json ] && { [ ! -d frontend/previews/node_modules/@resvg ] \
+         || echo "$changed" | grep -q '^frontend/previews/package-lock.json$'; }; then
+      if (cd frontend/previews && build env CI=true npm ci --omit=dev --no-audit --no-fund --silent); then log "previews: resvg installed"
+      else log "previews: npm ci failed; link previews fall back to the default card"; fi
+    fi
   fi
 
   if [ $do_fe = 1 ]; then

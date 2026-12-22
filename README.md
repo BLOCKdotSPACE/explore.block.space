@@ -46,3 +46,21 @@ tip follows the node; `frontend/` gets the full localized production build,
 staged in `dist-next` and swapped in, then `mempool-web` is restarted and
 smoke-checked. A failed check swaps the previous build back. Uncommitted edits
 in the checkout pause deploys until they are committed or discarded.
+
+## Link previews (block.space)
+
+What WhatsApp, Telegram and X show for a pasted link is decided in
+`frontend/previews/` and applied by `frontend/serve-native.js`:
+
+- `/block/<hash or height>` gets a card with the block's own figures and an
+  image drawn for it (`/og/block/<hash>.png`).
+- `/mempool-block/<n>` gets a card that names the position in the queue and
+  carries no figures: clients cache a preview for days, and a pending block
+  changes every few seconds.
+- Every other page gets the default card from `frontend/src/index.mempool.html`.
+
+The tags are written into the page for every visitor, not only for crawlers.
+Images are SVG rasterised by resvg, the one package in `frontend/previews`
+(installed by the deployer); without it pages fall back to the default image.
+Change a card's design and bump `DESIGN` in `frontend/previews/index.js`, or
+clients keep showing the old picture. Tests: `cd frontend/previews && npm ci && npm test`.
