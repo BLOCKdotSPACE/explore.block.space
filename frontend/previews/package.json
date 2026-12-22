@@ -1,0 +1,14 @@
+{
+  "name": "explore-block-space-previews",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Link-preview images for explore.block.space, drawn as SVG and rasterised by resvg. Loaded by ../serve-native.js; installed by tools/autodeploy.sh.",
+  "license": "AGPL-3.0",
+  "scripts": {
+    "test": "node --test test.js",
+    "default-image": "node make-default-image.js"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2"
+  }
+}

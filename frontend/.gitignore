@@ -20,6 +20,7 @@ wait-for
 
 # dependencies
 /node_modules
+/previews/node_modules
 
 # profiling files
 chrome-profiler-events.json

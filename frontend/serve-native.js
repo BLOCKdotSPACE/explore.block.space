@@ -12,7 +12,13 @@
 //   /api/v1/services  -> https://mempool.space    (external; accelerator etc.)
 //   /api/v1           -> http://backend/api/v1    (path preserved)
 //   /api/             -> http://backend/api/v1/   (REWRITTEN, /api/x -> /api/v1/x)
+//   /og/…             -> link-preview images (previews/index.js)
 //   everything else   -> static, SPA-fallback to index.html
+//
+// LINK PREVIEWS (2026-12-21): /block/<id> and /mempool-block/<n> are served
+// index.html with that page's own og:/twitter: tags, for every visitor; see
+// previews/index.js for why. A page is never held longer than the lookup
+// timeout there, and any failure serves the page with its default tags.
 //
 // Getting /api/ vs /api/v1 backwards silently breaks half the explorer, so the
 // rewrite is spelled out rather than inferred.
@@ -22,11 +28,16 @@ const https = require('https');
 const fs    = require('fs');
 const path  = require('path');
 
-const ROOT    = path.join(__dirname, 'dist/mempool/browser');
+const ROOT    = process.env.FRONTEND_ROOT || path.join(__dirname, 'dist/mempool/browser');
 const PORT    = parseInt(process.env.FRONTEND_HTTP_PORT || '4080', 10);
 const BACKEND = { host: process.env.BACKEND_HOST || '127.0.0.1',
                   port: parseInt(process.env.BACKEND_PORT || '8999', 10) };
 const SERVICES_HOST = 'mempool.space';
+
+// Optional by construction: the explorer serves with or without it.
+let previews = null;
+try { previews = require('./previews'); }
+catch (e) { console.log(`link previews disabled: ${e.message}`); }
 
 // Local BLOCKSPACE services surfaced through the explorer origin so the
 // Angular app can fetch inscription/counter content same-origin:
@@ -149,7 +160,15 @@ function pickLocale(req) {
   return DEFAULT_LOCALE;
 }
 
-function serveStatic(req, res) {
+// index.html as sent: this page's card (if it has one) and versioned URLs
+// for the fixed-name scripts. Falls back to the file as built.
+function pageHtml(buf, card) {
+  if (!previews) return buf;
+  try { return Buffer.from(previews.rewriteHead(buf.toString('utf8'), card, previews.scriptVersions(ROOT)), 'utf8'); }
+  catch (e) { return buf; }
+}
+
+function serveStatic(req, res, card) {
   const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
   const segs = urlPath.split('/').filter(Boolean);
   const explicit = segs.length && LOCALES.has(segs[0]) ? segs[0] : null;
@@ -184,7 +203,7 @@ function serveStatic(req, res) {
         return fs.readFile(path.join(ROOT, DEFAULT_LOCALE, 'index.html'), (e3, idx) => {
           if (e3) { res.writeHead(404, {'content-type':'text/plain'}); return res.end('not found'); }
           res.writeHead(200, {'content-type':'text/html; charset=utf-8', 'cache-control':'no-cache'});
-          res.end(idx);
+          res.end(pageHtml(idx, card));
         });
       }
       const ext = path.extname(file).toLowerCase();
@@ -193,7 +212,7 @@ function serveStatic(req, res) {
       // clients pin to a stale bundle after a deploy.
       headers['cache-control'] = ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable';
       res.writeHead(200, headers);
-      res.end(buf);
+      res.end(ext === '.html' ? pageHtml(buf, card) : buf);
     });
   }
 }
@@ -209,6 +228,18 @@ const server = http.createServer((req, res) => {
   if (u === '/api')                     return proxy(req, res, '/api/v1');
   for (const t of LOCAL_UPSTREAMS) {
     if (u.startsWith(t.prefix)) return proxyLocal(req, res, t.targets, '/' + u.slice(t.prefix.length));
+  }
+  if (previews) {
+    if (u.startsWith('/og/')) {
+      if (previews.serveImage(req, res, BACKEND)) return;
+      res.writeHead(404, {'content-type':'text/plain', 'cache-control':'no-store'});   // not a page: no SPA fallback
+      return res.end('not found\n');
+    }
+    if (previews.parseRoute(u, LOCALES)) {
+      previews.cardForRequest(u, LOCALES, BACKEND)
+        .then((card) => serveStatic(req, res, card), () => serveStatic(req, res));
+      return;
+    }
   }
   return serveStatic(req, res);
 });
