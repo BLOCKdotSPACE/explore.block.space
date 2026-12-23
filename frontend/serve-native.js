@@ -19,6 +19,9 @@
 // index.html with that page's own og:/twitter: tags, for every visitor; see
 // previews/index.js for why. A page is never held longer than the lookup
 // timeout there, and any failure serves the page with its default tags.
+// Since 2026-12-23 the card's image is a picture of the page itself (the
+// strip, the figures, the block with its inscriptions), drawn by previews/
+// from the backend: it reads a pending block over the backend's websocket.
 //
 // Getting /api/ vs /api/v1 backwards silently breaks half the explorer, so the
 // rewrite is spelled out rather than inferred.
@@ -231,12 +234,12 @@ const server = http.createServer((req, res) => {
   }
   if (previews) {
     if (u.startsWith('/og/')) {
-      if (previews.serveImage(req, res, BACKEND)) return;
+      if (previews.serveImage(req, res, BACKEND, { root: ROOT })) return;
       res.writeHead(404, {'content-type':'text/plain', 'cache-control':'no-store'});   // not a page: no SPA fallback
       return res.end('not found\n');
     }
     if (previews.parseRoute(u, LOCALES)) {
-      previews.cardForRequest(u, LOCALES, BACKEND)
+      previews.cardForRequest(u, LOCALES, BACKEND, { root: ROOT, userAgent: req.headers['user-agent'] })
         .then((card) => serveStatic(req, res, card), () => serveStatic(req, res));
       return;
     }

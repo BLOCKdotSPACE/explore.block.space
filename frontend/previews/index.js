@@ -2,42 +2,67 @@
 // Link previews for explore.block.space: what WhatsApp, Telegram and X show
 // when someone pastes a block link. Loaded by ../serve-native.js.
 //
-// A PREVIEW IS CACHED BY THE CLIENT, for days, keyed on the URL. So a card may
-// only carry what cannot change:
+// THE CARD IS A PICTURE OF THE PAGE (2026-12-23). A pasted block link shows
+// what the page shows: the strip of blocks with the pointer under the open
+// one, the figures, and the block itself with every inscription image in its
+// transaction's square. pagecard.js draws it, snapshot.js gathers it.
 //
-//   /block/<hash|height>   a mined block is fixed: the card carries its
-//                          figures and an image drawn for that block.
+//   /block/<hash|height>   a mined block is fixed, and so is its picture once
+//                          it is six blocks deep and its neighbours are final;
+//                          until then the picture is kept two minutes.
 //   /mempool-block/<n>     a position in the queue, refilled every few
-//                          seconds: the card names the position and carries
-//                          no figures at all.
+//                          seconds. Its card is a DATED picture of the moment
+//                          the link was shared: the image URL carries a time
+//                          token, so each share gets its own picture and a
+//                          client's cache never mixes two moments. The time
+//                          is printed on the picture and in the description.
+//
+// A PREVIEW IS CACHED BY THE CLIENT, for days, keyed on the URL. A pending
+// block's card therefore goes on showing the moment it was made, long after
+// the block is mined: that is why it says when that was.
+//
+// When the backend cannot be read the old cards are served instead (figures
+// only for a mined block, the position only for a pending one), uncached.
 //
 // The tags go into the page for EVERY visitor, not only for known crawlers:
 // WhatsApp fetches the page from the sender's own phone, so there is no
 // crawler address or reliable user agent to detect.
 //
-// Images are SVG rasterised by @resvg/resvg-js, the one dependency here
-// (previews/node_modules, installed by tools/autodeploy.sh). If it is missing
-// the server still runs: pages keep the default card from index.html.
+// Images are SVG rasterised by @resvg/resvg-js (previews/node_modules,
+// installed by tools/autodeploy.sh). If it is missing the server still runs:
+// pages keep the default card from index.html. The other dependency,
+// @cwasm/webp, decodes WebP inscriptions (webp.js); without it their squares
+// stay plain.
+// Reading a pending block needs Node's own WebSocket client (Node 22+).
 //
 // The page <title> and <meta name="description"> are left alone on purpose:
 // the Angular SeoService reads both at boot as its base strings, and a
 // per-block value there would leak into every later page of the session.
 
 const fs   = require('fs');
-const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
+const { getJson, pendingSnapshot, minedSnapshot, PENDING_SLOTS } = require('./snapshot');
+const page = require('./pagecard');
 
 const ORIGIN = (process.env.SITE_ORIGIN || 'https://explore.block.space').replace(/\/+$/, '');
 const SITE   = 'explore.block.space';
 // Bump when a card's DESIGN changes: it is part of every image URL, and a new
 // URL is the only thing that gets past a client's cached preview.
-const DESIGN = '1';
+const DESIGN = '2';
+// The default image is a committed file named in index.html: its version moves
+// only when that file is redrawn (and index.mempool.html with it).
+const DEFAULT_IMAGE_VERSION = '1';
 const W = 1200, H = 630;
 const DEFAULT_IMAGE = '/resources/previews/explore-block-space.png';
 const MAX_BLOCK_BYTES = 4000000;   // 4,000,000 weight units, all witness
-const PENDING_SLOTS = 8;           // the backend projects 8 blocks; the last holds the rest
 const LOOKUP_TIMEOUT_MS = 1500;    // a page is never held longer than this for its card
+const MOMENT_S = 20;               // pending pictures: shares within this many seconds get the same one
+const SETTLED_DEPTH = 6;           // blocks on top before a mined block's picture is kept for good
+// Who fetches a page only to build a preview. Used for ONE thing: starting the
+// picture while the page is still being answered, so it is ready when they
+// ask for it. Nothing is hidden from anyone else: the tags are in every page.
+const PREVIEW_AGENTS = /twitterbot|facebookexternalhit|facebot|whatsapp|telegrambot|slackbot|discordbot|linkedinbot|pinterest|redditbot|mastodon|bluesky|iframely|embedly|skypeuripreview|vkshare|signal/i;
 
 // ---------------------------------------------------------------- routes
 
@@ -65,30 +90,15 @@ function parseImageRoute(url) {
   const p = (url || '').split(/[?#]/)[0];
   let m;
   if ((m = /^\/og\/block\/([0-9a-f]{64})\.png$/.exec(p))) return { kind: 'block', hash: m[1] };
-  if ((m = /^\/og\/mempool-block\/([0-7])\.png$/.exec(p))) return { kind: 'pending', index: +m[1] };
+  if ((m = /^\/og\/mempool-block\/([0-7])\.png$/.exec(p))) {
+    const t = /[?&]t=([0-9a-z]{1,9})(?:&|$)/.exec((url || '').split('#')[0]);
+    return t ? { kind: 'pending', index: +m[1], token: t[1] } : { kind: 'pending', index: +m[1] };
+  }
   if (p === '/og/default.png') return { kind: 'default' };
   return null;
 }
 
 // ---------------------------------------------------------------- block data
-
-function getJson(backend, apiPath, timeoutMs, asText) {
-  return new Promise((resolve, reject) => {
-    const req = http.get({ host: backend.host, port: backend.port, path: apiPath, timeout: timeoutMs }, (r) => {
-      if (r.statusCode !== 200) { r.resume(); return reject(new Error(`${apiPath} -> ${r.statusCode}`)); }
-      const chunks = [];
-      let size = 0;
-      r.on('data', (c) => { size += c.length; if (size > 1e6) req.destroy(new Error('too large')); else chunks.push(c); });
-      r.on('end', () => {
-        const body = Buffer.concat(chunks).toString('utf8');
-        if (asText) return resolve(body.trim());
-        try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
-      });
-    });
-    req.on('timeout', () => req.destroy(new Error(`${apiPath} timed out`)));
-    req.on('error', reject);
-  });
-}
 
 // What a card needs from a block, and nothing else.
 function summarise(b) {
@@ -178,9 +188,33 @@ function pendingWords(index) {
   };
 }
 
+// The queue of pending blocks, for a pending card's words. Kept a few seconds:
+// it is asked for on every pending-block page view. Never rejects.
+let queueHit = null;   // { at, key, value }
+async function lookupQueue(backend, timeoutMs = LOOKUP_TIMEOUT_MS) {
+  const key = `${backend.host}:${backend.port}`;
+  if (queueHit && queueHit.key === key && Date.now() - queueHit.at < 3000) return queueHit.value;
+  try {
+    const q = await getJson(backend, '/api/v1/fees/mempool-blocks', timeoutMs);
+    const value = Array.isArray(q) && q.every((b) => b && b.blockVSize > 0 && Array.isArray(b.feeRange) && b.feeRange.length) ? q : null;
+    queueHit = { at: Date.now(), key, value };
+    return value;
+  } catch (e) { return null; }
+}
+
+// Pending pictures are named by the moment they show: seconds / MOMENT_S, base 36.
+const momentNow = () => Math.floor(Date.now() / 1000 / MOMENT_S);
+// The moment a requested token stands for: its own while that is recent, else now.
+function momentFor(token) {
+  const now = momentNow();
+  const m = /^[0-9a-z]{1,9}$/.test(token || '') ? parseInt(token, 36) : NaN;
+  return (m <= now && m >= now - 3) ? m : now;
+}
+
 // The card as data: { title, description, url, image, alt }.
-// `block` is a summary from lookupBlock; `canRender` is whether /og/ images work.
-function cardFor(route, block, canRender) {
+// `block` is a summary from lookupBlock; `canRender` is whether /og/ images work;
+// `queue` is lookupQueue's answer, for a pending card (null: say only the position).
+function cardFor(route, block, canRender, queue) {
   if (route.kind === 'block' && block) {
     const parts = [];
     if (block.pool) parts.push(`Mined by ${block.pool}`);
@@ -193,17 +227,27 @@ function cardFor(route, block, canRender) {
       description: parts.join(' · '),
       url: `${ORIGIN}/block/${block.hash}`,
       image: canRender ? `${ORIGIN}/og/block/${block.hash}.png?v=${DESIGN}` : null,
-      alt: `Bitcoin block ${int(block.height)}: ${bytes(block.size)} of blockspace used${block.pool ? `, mined by ${block.pool}` : ''}.`,
+      alt: `Bitcoin block ${int(block.height)} as explore.block.space shows it: ${bytes(block.size)} of blockspace used${block.pool ? `, mined by ${block.pool}` : ''}, each transaction a square, with the inscriptions they carry.`,
     };
   }
   if (route.kind === 'pending') {
     const w = pendingWords(route.index);
+    const now = Math.floor(Date.now() / 1000);
+    const image = canRender ? `${ORIGIN}/og/mempool-block/${route.index}.png?v=${DESIGN}&t=${momentNow().toString(36)}` : null;
+    const b = queue && queue[route.index];
+    if (!b) {
+      return { title: w.title, description: w.line, url: `${ORIGIN}/mempool-block/${route.index}`, image,
+               alt: `The queue of pending Bitcoin blocks, with the ${ordinal(route.index + 1)} highlighted.` };
+    }
+    const f = page._format, r = b.feeRange, when = `${f.utcClock(now)} on ${f.utcDay(now)}`;
     return {
-      title: w.title,
-      description: w.line,
+      title: page.pendingTitle(route.index, b, PENDING_SLOTS),
+      description: [`${plural(b.nTx, 'transaction', 'transactions')} waiting to be mined`, page._format.bytes(b.blockSize),
+                    `median fee ~${f.fee(b.medianFee, true)} sat/vB`, `fee span ${f.fee(r[0])} - ${f.fee(r[r.length - 1])} sat/vB`,
+                    `as of ${when}`].join(' · '),
       url: `${ORIGIN}/mempool-block/${route.index}`,
-      image: canRender ? `${ORIGIN}/og/mempool-block/${route.index}.png?v=${DESIGN}` : null,
-      alt: `The queue of pending Bitcoin blocks, with the ${ordinal(route.index + 1)} highlighted.`,
+      image,
+      alt: `The ${ordinal(route.index + 1)} pending Bitcoin block as explore.block.space showed it at ${when}: its place in the queue, its figures, and each transaction a square, with the inscriptions they carry.`,
     };
   }
   return null;
@@ -214,7 +258,7 @@ function cardFor(route, block, canRender) {
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 function cardTags(card) {
-  const image = card.image || `${ORIGIN}${DEFAULT_IMAGE}?v=${DESIGN}`;
+  const image = card.image || `${ORIGIN}${DEFAULT_IMAGE}?v=${DEFAULT_IMAGE_VERSION}`;
   const alt = card.image ? card.alt : `${SITE}: a bar of blockspace with a claimed segment`;
   return [
     `<meta property="og:type" content="website" />`,
@@ -372,7 +416,8 @@ function renderer() {
 const canRender = () => !!renderer();
 
 const FONT_DIR = path.join(__dirname, 'fonts');
-const FONT_FILES = ['UbuntuSans-Regular.ttf', 'UbuntuSans-Bold.ttf', 'UbuntuSansMono-Regular.ttf', 'UbuntuSansMono-SemiBold.ttf']
+const FONT_FILES = ['UbuntuSans-Regular.ttf', 'UbuntuSans-Bold.ttf', 'UbuntuSansMono-Regular.ttf', 'UbuntuSansMono-SemiBold.ttf',
+  'LiberationSans-Regular.ttf', 'LiberationSans-Bold.ttf']
   .map((f) => path.join(FONT_DIR, f));
 
 async function toPng(svg) {
@@ -382,69 +427,131 @@ async function toPng(svg) {
   return image.asPng();
 }
 
-// Rendered PNGs, newest last. The edge caches each URL, but a ?query makes a
-// new edge URL for the same picture; this keeps that from costing a render.
-const pngs = new Map();
-const PNGS_MAX = 300, RENDER_MAX_ACTIVE = 2, RENDER_MAX_WAITING = 40;
+// PICTURES. A picture is { png, cache }: `cache` is how long it stays true,
+// 'forever', a number of seconds, or 0 for a stand-in drawn because the
+// backend could not be read. Kept in memory newest last, so the edge asking
+// again under another URL, or two crawlers at once, cost one build.
+const pictures = new Map();   // key -> { png, cache, at }
+let pictureBytes = 0;
+const PICTURES_MAX = 400, PICTURES_MAX_BYTES = 64e6, STAND_IN_S = 15;
+const BUILD_MAX_ACTIVE = 2, BUILD_MAX_WAITING = 40;
 const inflight = new Map();
 let active = 0;
 const waiting = [];
 
-function renderLimited(key, makeSvg) {
-  if (pngs.has(key)) return Promise.resolve(pngs.get(key));
+function keepPicture(key, picture) {
+  const old = pictures.get(key);
+  if (old) pictureBytes -= old.png.length;
+  pictures.delete(key);
+  pictures.set(key, picture);
+  pictureBytes += picture.png.length;
+  while (pictures.size > PICTURES_MAX || (pictureBytes > PICTURES_MAX_BYTES && pictures.size > 1)) {
+    const [first, value] = pictures.entries().next().value;
+    pictureBytes -= value.png.length;
+    pictures.delete(first);
+  }
+}
+const stillTrue = (p) => p.cache === 'forever' || Date.now() - p.at < Math.max(p.cache, STAND_IN_S) * 1000;
+
+// The picture under `key`, built by `build()` (-> { png, cache }) unless one
+// that is still true is kept or already being built. At most BUILD_MAX_ACTIVE
+// builds run at once: a build reads megabytes from the backend and rasterises.
+function picture(key, build) {
+  const hit = pictures.get(key);
+  if (hit && stillTrue(hit)) return Promise.resolve(hit);
   if (inflight.has(key)) return inflight.get(key);
-  if (waiting.length >= RENDER_MAX_WAITING) return Promise.reject(Object.assign(new Error('busy'), { busy: true }));
+  if (waiting.length >= BUILD_MAX_WAITING) return Promise.reject(Object.assign(new Error('busy'), { busy: true }));
   const p = new Promise((resolve, reject) => {
     const run = () => {
       active++;
-      toPng(makeSvg()).then((png) => { remember(pngs, key, png, PNGS_MAX); resolve(png); }, reject)
+      Promise.resolve().then(build).then((made) => { const kept = { ...made, at: Date.now() }; keepPicture(key, kept); resolve(kept); }, reject)
         .finally(() => { active--; inflight.delete(key); const next = waiting.shift(); if (next) next(); });
     };
-    if (active < RENDER_MAX_ACTIVE) run(); else waiting.push(run);
+    if (active < BUILD_MAX_ACTIVE) run(); else waiting.push(run);
   });
   inflight.set(key, p);
   return p;
 }
 
+// A pending block at this moment; the position-only card if the queue cannot be read.
+function pendingPicture(backend, index, moment, opts) {
+  return picture(`p${index}:${moment}`, async () => {
+    let snapshot;
+    try { snapshot = await pendingSnapshot(backend, index, opts); }
+    catch (e) { return { png: await toPng(pendingSvg(index)), cache: 0 }; }
+    return { png: await toPng(page.pageSvg(snapshot)), cache: snapshot.complete ? 'forever' : 60 };
+  });
+}
+
+// A mined block; its figures-only card if its transactions cannot be read.
+// `block` is lookupBlock's summary: the block is known to exist.
+function minedPicture(backend, block, opts) {
+  return picture(`b${block.hash}`, async () => {
+    let snapshot;
+    try { snapshot = await minedSnapshot(backend, block.hash, opts); }
+    catch (e) { return { png: await toPng(blockSvg(block)), cache: 0 }; }
+    const settled = snapshot.complete && snapshot.tip !== null && snapshot.tip - snapshot.block.height >= SETTLED_DEPTH;
+    return { png: await toPng(page.pageSvg(snapshot)), cache: settled ? 'forever' : 120 };
+  });
+}
+
+const FOREVER = 'public, max-age=31536000, immutable';
+const cacheHeader = (cache) => (cache === 'forever' ? FOREVER : cache > 0 ? `public, max-age=${cache}` : 'no-store');
+
 // Answers /og/… requests. Returns false when the URL is not one of ours.
-function serveImage(req, res, backend) {
+// opts.root: the built frontend's directory, for the mining-pool logos.
+function serveImage(req, res, backend, opts = {}) {
   const route = parseImageRoute(req.url);
   if (!route) return false;
   const fail = (code, msg) => { res.writeHead(code, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end(msg + '\n'); };
   if (req.method !== 'GET' && req.method !== 'HEAD') { fail(405, 'method not allowed'); return true; }
   if (!canRender()) {   // the page tags never point here in this state; be useful anyway
-    res.writeHead(302, { location: `${DEFAULT_IMAGE}?v=${DESIGN}`, 'cache-control': 'no-store' }); res.end();
+    res.writeHead(302, { location: `${DEFAULT_IMAGE}?v=${DEFAULT_IMAGE_VERSION}`, 'cache-control': 'no-store' }); res.end();
     return true;
   }
   (async () => {
-    let key, make;
+    let made, cache;
     if (route.kind === 'block') {
       const block = await lookupBlock(backend, route, 8000);
       if (!block) return fail(404, 'no such block');
-      key = `b${block.hash}`; make = () => blockSvg(block);
-    } else if (route.kind === 'pending') { key = `p${route.index}`; make = () => pendingSvg(route.index); }
-    else { key = 'default'; make = defaultSvg; }
-    const png = await renderLimited(key, make);
-    res.writeHead(200, { 'content-type': 'image/png', 'content-length': png.length,
-                         'cache-control': 'public, max-age=31536000, immutable' });
-    res.end(req.method === 'HEAD' ? undefined : png);
+      made = await minedPicture(backend, block, opts);
+      cache = made.cache;
+    } else if (route.kind === 'pending') {
+      made = await pendingPicture(backend, route.index, momentFor(route.token), opts);
+      // a URL without a moment in it names no particular picture: never kept long
+      cache = made.cache === 'forever' && !route.token ? 60 : made.cache;
+    } else {
+      made = await picture('default', async () => ({ png: await toPng(defaultSvg()), cache: 'forever' }));
+      cache = made.cache;
+    }
+    res.writeHead(200, { 'content-type': 'image/png', 'content-length': made.png.length, 'cache-control': cacheHeader(cache) });
+    res.end(req.method === 'HEAD' ? undefined : made.png);
   })().catch((e) => fail(e.busy ? 503 : 500, e.busy ? 'busy' : 'render failed'));
   return true;
 }
 
 // The card for a page request, or null. Never rejects and never takes longer
-// than the lookup timeout.
-async function cardForRequest(url, locales, backend) {
+// than the lookup timeout. opts.userAgent: when it is a preview fetcher's, the
+// picture is started now so it is ready when they ask for it; opts.root as above.
+async function cardForRequest(url, locales, backend, opts = {}) {
   const route = parseRoute(url, locales);
   if (!route) return null;
-  if (route.kind === 'pending') return cardFor(route, null, canRender());
+  const eager = canRender() && PREVIEW_AGENTS.test(opts.userAgent || '');
+  if (route.kind === 'pending') {
+    const card = cardFor(route, null, canRender(), await lookupQueue(backend));
+    if (eager) pendingPicture(backend, route.index, momentNow(), opts).catch(() => {});
+    return card;
+  }
   const block = await lookupBlock(backend, route);
-  return block ? cardFor(route, block, canRender()) : null;
+  if (!block) return null;
+  if (eager) minedPicture(backend, block, opts).catch(() => {});
+  return cardFor(route, block, canRender());
 }
 
 module.exports = {
-  ORIGIN, DESIGN, DEFAULT_IMAGE, W, H,
-  parseRoute, parseImageRoute, summarise, lookupBlock, cardFor, cardForRequest, cardTags,
+  ORIGIN, DESIGN, DEFAULT_IMAGE, DEFAULT_IMAGE_VERSION, W, H,
+  parseRoute, parseImageRoute, summarise, lookupBlock, lookupQueue, cardFor, cardForRequest, cardTags,
   rewriteHead, scriptVersions, blockSvg, pendingSvg, defaultSvg, toPng, canRender, serveImage,
+  momentFor, momentNow, MOMENT_S, PREVIEW_AGENTS,
   _format: { int, bytes, rate, btc, ordinal, day, clock },
 };
